@@ -1,0 +1,10 @@
+[project]
+name = "squad-a1-quant-defensive"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "aa-sdk @ https://arena-dl.aurabitcapital.space/sdk/aa_sdk-0.1.0-py3-none-any.whl",
+]
+
+[tool.uv]
+package = false
