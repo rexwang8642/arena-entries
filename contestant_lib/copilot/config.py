@@ -20,10 +20,11 @@ WHITELISTED_MODELS: tuple[str, ...] = (
 class CopilotConfig:
     """Budget-safe, bounded-action configuration for low-frequency LLM risk supervision."""
 
-    routine_model: str = "deepseek/deepseek-v4-flash"
+    routine_model: str = "claude-code-api/claude-haiku-5-5"
     crisis_model: str = "claude-code-api/claude-sonnet-5-5"
     fallback_models: tuple[str, ...] = (
-        "claude-code-api/claude-haiku-5-5",
+        "deepseek/deepseek-v4-flash",
+        "claude-code-api/claude-sonnet-5-5",
         "gemini/gemini-4-neon",
     )
 
@@ -41,10 +42,10 @@ class CopilotConfig:
     max_abs_net_bias: float = 0.20
     avoid_haircut_mult: float = 0.50
 
-    # Inference limits
-    max_tokens: int = 220
+    # Inference limits (generous headroom for thinking/reasoning models)
+    max_tokens: int = 1200
     temperature: float = 0.0
-    min_step_time_left_s: float = 20.0
+    min_step_time_left_s: float = 15.0
 
     # Event trigger thresholds (wake crisis model only on meaningful stress)
     dd_alert_threshold: float = 0.045

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from aa_sdk import ArenaClient, ArenaError
 
@@ -20,13 +22,88 @@ SYSTEM_PROMPT = (
     "A proven deterministic quant engine already computed target weights (`quant_w`). "
     "Your ONLY role is to evaluate regime risk (trend vs chop vs cascade crisis vs squeeze) "
     "and output a compact JSON risk overlay. Never invent new symbols or chase noise. "
-    "Reply with ONLY valid JSON matching:\n"
+    "Reply with ONLY a single valid JSON object (no markdown, no commentary):\n"
     '{"regime":"trend"|"chop"|"crisis"|"squeeze",'
     '"risk_scale":0.35..1.15,'
     '"net_bias":-0.20..0.20,'
     '"avoid_instruments":[],'
     '"note":"<=20 Chinese chars"}'
 )
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_DIRECTIVE_KEYS = frozenset({"regime", "risk_scale", "net_bias", "avoid_instruments", "note"})
+
+
+def _extract_message_texts(resp: Mapping[str, Any]) -> list[str]:
+    """Extract candidate text strings from an OpenAI-compatible chat completion response."""
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return []
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return []
+    msg = first.get("message")
+    if not isinstance(msg, Mapping):
+        return []
+
+    texts: list[str] = []
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str) and raw_content.strip():
+        texts.append(raw_content)
+    elif isinstance(raw_content, list):
+        parts: list[str] = []
+        for item in raw_content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        joined = "\n".join(p for p in parts if p.strip())
+        if joined:
+            texts.append(joined)
+
+    # Secondary fallback for reasoning models that emit JSON inside reasoning_content
+    for extra_key in ("reasoning_content", "reasoning"):
+        extra = msg.get(extra_key)
+        if isinstance(extra, str) and extra.strip():
+            texts.append(extra)
+    return texts
+
+
+def _extract_best_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Find the best JSON directive object even amid <think> tags, markdown, or extra braces."""
+    if not raw_text:
+        return None
+    cleaned = _THINK_BLOCK_RE.sub(" ", raw_text)
+    decoder = json.JSONDecoder()
+    candidates: list[dict[str, Any]] = []
+
+    for text in (cleaned, raw_text):
+        pos = 0
+        n = len(text)
+        while pos < n:
+            idx = text.find("{", pos)
+            if idx < 0:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                pos = idx + 1
+                continue
+            if isinstance(obj, dict):
+                candidates.append(obj)
+            pos = max(idx + 1, end_idx)
+        if candidates:
+            break
+
+    if not candidates:
+        return None
+    # Prefer the last JSON dict that contains at least one expected directive field
+    for obj in reversed(candidates):
+        if any(k in _DIRECTIVE_KEYS for k in obj):
+            return obj
+    return candidates[-1]
 
 
 @dataclass(frozen=True)
@@ -50,17 +127,11 @@ def parse_copilot_json(
     issued_step: int,
 ) -> CopilotDirective | None:
     """Strictly parse and clamp LLM JSON output; returns None on malformed content."""
-    if not raw_text:
+    obj = _extract_best_json_object(raw_text)
+    if obj is None:
         return None
-    start = raw_text.find("{")
-    end = raw_text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        obj = json.loads(raw_text[start : end + 1])
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
+    # Require at least one recognized directive field so random JSON snippets are rejected
+    if not any(k in _DIRECTIVE_KEYS for k in obj):
         return None
 
     regime = str(obj.get("regime", "neutral")).strip().lower()
@@ -119,18 +190,21 @@ class LLMRiskCopilot:
         self.call_count: int = 0
         self.fallback_count: int = 0
 
-    def _pick_model(self, is_crisis: bool, budget_left: float) -> str | None:
+    def _candidate_models(self, is_crisis: bool, budget_left: float) -> list[str]:
         # Use crisis model only if budget comfortably covers crisis reserve; otherwise routine model
         preferred = (
             self.cfg.crisis_model
             if (is_crisis and budget_left >= self.cfg.crisis_reserve_usd)
             else self.cfg.routine_model
         )
-        candidates = [preferred, self.cfg.routine_model, *self.cfg.fallback_models]
-        for m in candidates:
-            if m not in self._forbidden_models:
-                return m
-        return None
+        ordered = [preferred, self.cfg.routine_model, *self.cfg.fallback_models]
+        seen: set[str] = set()
+        out: list[str] = []
+        for m in ordered:
+            if m not in seen and m not in self._forbidden_models:
+                seen.add(m)
+                out.append(m)
+        return out
 
     def _active_cached_or_neutral(self, step_index: int) -> CopilotDirective:
         d = self._last_directive
@@ -177,51 +251,59 @@ class LLMRiskCopilot:
         if trigger is None:
             return self._active_cached_or_neutral(st.step_index)
 
-        model = self._pick_model(is_crisis, budget_left)
-        if model is None:
+        candidates = self._candidate_models(is_crisis, budget_left)
+        if not candidates:
             self._llm_disabled_reason = "no_allowed_model"
             return self._active_cached_or_neutral(st.step_index)
 
         dossier = build_market_dossier(snapshot, base_weights, micros, macro, trigger)
         self._last_call_step = st.step_index
-        self.call_count += 1
+        valid_insts = set(snapshot.instruments.keys())
 
-        try:
-            resp = self.client.chat_completion(
-                model=model,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": dossier},
-                ],
-                temperature=self.cfg.temperature,
-                max_tokens=self.cfg.max_tokens,
-            )
-            choices = resp.get("choices", [])
-            content = str(choices[0]["message"]["content"]) if choices else ""
-            parsed = parse_copilot_json(
-                content,
-                set(snapshot.instruments.keys()),
-                self.cfg,
-                issued_step=st.step_index,
-            )
-            if parsed is not None:
-                self._last_directive = parsed
-                return parsed
-            self.fallback_count += 1
-            return self._active_cached_or_neutral(st.step_index)
-        except ArenaError as err:
-            self.fallback_count += 1
-            if err.status == 402 or err.code == "arena_llm_budget_exceeded":
-                self._llm_disabled_reason = "budget_402"
-            elif err.status == 503:
-                # Local --no-llm mode: disable further LLM HTTP calls cleanly
-                self._llm_disabled_reason = "no_llm_503"
-            elif err.status == 403 or err.code == "arena_model_forbidden":
-                self._forbidden_models.add(model)
-            return self._active_cached_or_neutral(st.step_index)
-        except Exception:
-            self.fallback_count += 1
-            return self._active_cached_or_neutral(st.step_index)
+        # Try primary model; on parse/403/transient error, retry 1 fallback if step budget allows
+        for attempt_idx, model in enumerate(candidates[:2]):
+            if attempt_idx > 0:
+                elapsed_now = time.monotonic() - snapshot.step_started_monotonic
+                if (step_budget_s - elapsed_now) < self.cfg.min_step_time_left_s:
+                    break
+            self.call_count += 1
+            try:
+                resp = self.client.chat_completion(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": dossier},
+                    ],
+                    temperature=self.cfg.temperature,
+                    max_tokens=self.cfg.max_tokens,
+                )
+                for candidate_text in _extract_message_texts(resp):
+                    parsed = parse_copilot_json(
+                        candidate_text,
+                        valid_insts,
+                        self.cfg,
+                        issued_step=st.step_index,
+                    )
+                    if parsed is not None:
+                        self._last_directive = parsed
+                        return parsed
+                self.fallback_count += 1
+            except ArenaError as err:
+                self.fallback_count += 1
+                if err.status == 402 or err.code == "arena_llm_budget_exceeded":
+                    self._llm_disabled_reason = "budget_402"
+                    break
+                if err.status == 503:
+                    # Local --no-llm mode: disable further LLM HTTP calls cleanly
+                    self._llm_disabled_reason = "no_llm_503"
+                    break
+                if err.status == 403 or err.code == "arena_model_forbidden":
+                    self._forbidden_models.add(model)
+                    continue
+            except Exception:
+                self.fallback_count += 1
+
+        return self._active_cached_or_neutral(st.step_index)
 
     def apply_directive(
         self,
