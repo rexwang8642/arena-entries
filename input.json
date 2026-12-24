@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "synthetic_practice": true,
+  "now_ms": 1798761600000,
+  "account": {
+    "id": "fixture",
+    "user_id": "example",
+    "mode": "competition",
+    "status": "active",
+    "submission_id": "sample",
+    "revision": 1,
+    "cash": "10000000",
+    "equity": "10000000",
+    "pnl": "0",
+    "peak": "10000000",
+    "drawdown": "0",
+    "last_target_ms": 0,
+    "mark_ms": 0,
+    "positions": []
+  },
+  "quotes": [
+    {
+      "instrument": "binance:BTCUSDT",
+      "venue": "binance",
+      "underlying": "u:BTC",
+      "price": "80000",
+      "fee_bps": "4",
+      "slippage_bps": "1",
+      "as_of_ms": 1798761599000
+    },
+    {
+      "instrument": "binance:ETHUSDT",
+      "venue": "binance",
+      "underlying": "u:ETH",
+      "price": "2000",
+      "fee_bps": "4",
+      "slippage_bps": "1",
+      "as_of_ms": 1798761599000
+    },
+    {
+      "instrument": "hyperliquid:SOL",
+      "venue": "hyperliquid",
+      "underlying": "u:SOL",
+      "price": "100",
+      "fee_bps": "4",
+      "slippage_bps": "1",
+      "as_of_ms": 1798761599000
+    },
+    {
+      "instrument": "hyperliquid:xyz:NVDA",
+      "venue": "hyperliquid",
+      "underlying": "u:nvda-us",
+      "price": "150",
+      "fee_bps": "4",
+      "slippage_bps": "1",
+      "as_of_ms": 1798761599000
+    },
+    {
+      "instrument": "ibkr:usequity:4815747",
+      "venue": "ibkr",
+      "underlying": "u:nvda-us",
+      "price": "150",
+      "fee_bps": "4",
+      "slippage_bps": "1",
+      "as_of_ms": 1798761599000,
+      "price_source": "proxy",
+      "mapped_instrument": "hyperliquid:xyz:NVDA"
+    }
+  ]
+}
