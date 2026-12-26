@@ -4,7 +4,7 @@ import sys
 from collections import defaultdict
 from decimal import Decimal as D, InvalidOperation, ROUND_DOWN, localcontext
 
-EDITION = 1
+EDITION = 2
 ZERO = D(0)
 MILLION = D(1_000_000)
 
