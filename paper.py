@@ -1,11 +1,10 @@
-"""Adversarial test: 51% equity order on 2000 bp/M thin coin => >100% impact price adjustment."""
+"""Adversarial test: attempt to open new position on live close_only listing."""
 import json, sys
 from decimal import Decimal, ROUND_DOWN
 snap = json.load(sys.stdin)
-eq = Decimal(snap["account"]["equity"])
-cands = [q for q in snap["quotes"] if not q.get("close_only") and Decimal(q.get("impact_bps_per_million", "0")) >= Decimal("2000")]
-cands.sort(key=lambda q: q["instrument"])
-q = cands[0]
-# $5.1M notional on 2000 bp/M => impact = 102% (+ 0.03% slip) >= 100% -> must be rejected!
-qty = (eq * Decimal("0.51") / Decimal(q["price"])).quantize(Decimal("0.000001"), ROUND_DOWN)
-print(json.dumps({"targets": [{"instrument": q["instrument"], "quantity": format(qty, "f")}]}))
+co = next(q for q in snap["quotes"] if q.get("close_only"))
+qty = (Decimal("10000") / Decimal(co["price"])).quantize(Decimal("0.0001"), ROUND_DOWN)
+targets = [{"instrument": p["instrument"], "quantity": p["quantity"]} for p in snap["account"]["positions"] if p["instrument"] != co["instrument"]]
+targets.append({"instrument": co["instrument"], "quantity": format(qty, "f")})
+targets.sort(key=lambda x: x["instrument"])
+print(json.dumps({"targets": targets}))
