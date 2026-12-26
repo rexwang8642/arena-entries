@@ -1,0 +1,17 @@
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "aa-sdk"
+version = "0.2.6"
+source = { url = "https://arena-dl.aurabitcapital.space/sdk/aa_sdk-0.2.6-py3-none-any.whl" }
+wheels = [{ url = "https://arena-dl.aurabitcapital.space/sdk/aa_sdk-0.2.6-py3-none-any.whl", hash = "sha256:a96d24bd50bb9bd5b56340dd7bf1e6fc3a4a5e2cf38642c06048d33fe2b9dd39" }]
+
+[[package]]
+name = "my-arena-agent"
+version = "0.2.6"
+source = { virtual = "." }
+dependencies = [{ name = "aa-sdk" }]
+
+[package.metadata]
+requires-dist = [{ name = "aa-sdk", url = "https://arena-dl.aurabitcapital.space/sdk/aa_sdk-0.2.6-py3-none-any.whl" }]
