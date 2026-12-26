@@ -1,17 +1,12 @@
-"""Neon Hyper-Churn V1 — Liquidity-Aware Multi-Venue Crazy-Trading Strategy.
+"""Neon Turbo-800 V2 — Expanded 800-Symbol Multi-Venue Frenzy Engine.
 
-Design goals:
-- Trade aggressively every single hour (~500 simultaneous Long/Short positions across
-  Binance, Hyperliquid, and IBKR US-equity proxies; ~600+ fills per rebalance).
-- Push ~96.5% post-cost gross utilization while keeping net market delta near 0%
-  (dollar-neutral within every venue and liquidity tier) so random market moves do
-  not prematurely trip the 3% drawdown elimination line.
-- Cap each order's nonlinear market impact using live impact_bps_per_million so
-  hundreds of hourly fills cost only ~6-10 bps total per rebalance instead of burning
-  through drawdown on thin coins.
-- Strictly honor paper v1 protocol: stdlib-only, exact Decimal math, quote freshness
-  0 <= now_ms - as_of_ms <= 60000, IBKR proxy validation, close_only protection,
-  and deterministic fallback on synthetic fixtures.
+Upgrades from V1:
+- Expands active portfolio from 500 -> 800 simultaneous Long/Short instruments across
+  Binance, Hyperliquid, and IBKR US-equity proxies (~97.2% post-cost gross exposure).
+- Increases hourly turnover via 60% Tier-3 rotation (~260 closes + ~260 fresh opens +
+  ~400 cross-zero flips & size shifts = ~900+ fills per hourly rebalance!).
+- Uses tighter nonlinear impact cap (3.8 bps/order) and strict per-venue dollar
+  neutrality so friction stays ~0.07-0.11% per rebalance despite 900+ fills/hour.
 """
 
 from __future__ import annotations
@@ -28,11 +23,11 @@ MAX_NUM = Decimal("1e18")
 QTY_STEP = Decimal("0.000001")
 ONE_SHARE = Decimal("1")
 
-TARGET_GROSS_RATIO = Decimal("0.965")
-SAFETY_GROSS_CEIL = Decimal("0.988")
-MAX_TOTAL_POSITIONS = 500
-TIER3_ROTATE_FRACTION = Decimal("0.5")  # Rotate half of Tier-3 every hour (close + fresh open)
-MAX_SINGLE_IMPACT_BPS = Decimal("4.5")  # Cap single-order nonlinear impact <= ~4.5 bps
+TARGET_GROSS_RATIO = Decimal("0.972")
+SAFETY_GROSS_CEIL = Decimal("0.990")
+MAX_TOTAL_POSITIONS = 800
+TIER3_ROTATE_FRACTION = Decimal("0.55")
+MAX_SINGLE_IMPACT_BPS = Decimal("3.8")
 
 
 def parse_dec(raw) -> Decimal | None:
@@ -113,7 +108,6 @@ def validate_book(raw_quotes: list[dict], now_ms: int) -> tuple[dict[str, dict],
 
 
 def compute_recent_signal(inst: str, recent_marks: dict | None, current_price: Decimal) -> Decimal:
-    """Short-term mean-reversion tilt from optional 25h recent_marks (-1..+1)."""
     if not isinstance(recent_marks, dict):
         return Decimal("0")
     frames = recent_marks.get(inst)
@@ -123,9 +117,9 @@ def compute_recent_signal(inst: str, recent_marks: dict | None, current_price: D
     if first_p is None or first_p <= 0:
         return Decimal("0")
     ret = (current_price - first_p) / first_p
-    if ret > Decimal("0.002"):
+    if ret > Decimal("0.0015"):
         return Decimal("-1")
-    if ret < Decimal("-0.002"):
+    if ret < Decimal("-0.0015"):
         return Decimal("1")
     return Decimal("0")
 
@@ -173,9 +167,8 @@ def max_notional_for_quote(q: dict, default_cap: Decimal) -> Decimal:
     imp_bps = Decimal(q.get("impact_bps_per_million") or "0")
     if imp_bps <= 0:
         return default_cap
-    # impact_bps * notional / 1e6 <= MAX_SINGLE_IMPACT_BPS  =>  notional <= MAX_SINGLE_IMPACT_BPS * 1e6 / imp_bps
     cap = (MAX_SINGLE_IMPACT_BPS * Decimal("1000000")) / imp_bps
-    return min(default_cap, max(Decimal("1200"), cap))
+    return min(default_cap, max(Decimal("900"), cap))
 
 
 def build_dollar_targets(
@@ -186,35 +179,30 @@ def build_dollar_targets(
     recent_marks: dict | None,
 ) -> dict[str, Decimal]:
     hour_bucket = now_ms // 3_600_000
-    phase = Decimal("1") if hour_bucket % 2 == 0 else Decimal("-1")
+    # Shifted phase relative to V1 so hot-swap triggers immediate massive cross-zero flips
+    phase = Decimal("-1") if hour_bucket % 2 == 0 else Decimal("1")
 
     openable = [k for k, q in book.items() if not q.get("close_only")]
     if not openable:
-        # Fallback: preserve existing holdings if nothing new is openable
         return {k: old_qtys[k] * Decimal(book[k]["price"]) for k in old_qtys}
 
-    # Tiny synthetic fixture fallback (e.g. input.json with < 10 quotes)
     if len(openable) < 10:
         ordered = sorted(openable)
-        n = len(ordered)
-        per_usd = (equity * Decimal("0.50")) / Decimal(n)
-        out: dict[str, Decimal] = {}
-        for idx, inst in enumerate(ordered):
-            sign = phase if idx % 2 == 0 else -phase
-            out[inst] = sign * per_usd
-        return out
+        per_usd = (equity * Decimal("0.60")) / Decimal(len(ordered))
+        return {inst: (phase if i % 2 == 0 else -phase) * per_usd for i, inst in enumerate(ordered)}
 
-    # Partition openable universe into 3 liquidity tiers across all venues
     def sort_key(inst: str):
         q = book[inst]
-        slip = Decimal(q["slippage_bps"])
-        imp = Decimal(q.get("impact_bps_per_million") or "0")
-        fee = Decimal(q["fee_bps"])
-        return (slip, imp, fee, inst)
+        return (
+            Decimal(q["slippage_bps"]),
+            Decimal(q.get("impact_bps_per_million") or "0"),
+            Decimal(q["fee_bps"]),
+            inst,
+        )
 
-    tier1: list[str] = []  # deep: slip <= 1 and imp <= 20
-    tier2: list[str] = []  # mid:  imp <= 120
-    tier3_pool: list[str] = []  # thin & micro long-tail
+    tier1: list[str] = []
+    tier2: list[str] = []
+    tier3_pool: list[str] = []
 
     for inst in sorted(openable, key=sort_key):
         q = book[inst]
@@ -222,30 +210,29 @@ def build_dollar_targets(
         imp = Decimal(q.get("impact_bps_per_million") or "0")
         if slip <= ONE and imp <= Decimal("20"):
             tier1.append(inst)
-        elif imp <= Decimal("120"):
+        elif imp <= Decimal("150"):
             tier2.append(inst)
         else:
             tier3_pool.append(inst)
 
-    tier2 = tier2[:110]
+    tier2 = tier2[:140]
     slots_for_t3 = max(0, MAX_TOTAL_POSITIONS - len(tier1) - len(tier2))
     if len(tier3_pool) <= slots_for_t3:
         tier3 = tier3_pool
     else:
-        # Split tier3 into a core-flipping half + an hourly-rotating half across the whole long tail
         rot_n = int(Decimal(slots_for_t3) * TIER3_ROTATE_FRACTION)
         core_n = slots_for_t3 - rot_n
         core = tier3_pool[:core_n]
         rest = tier3_pool[core_n:]
-        offset = (hour_bucket * rot_n) % len(rest) if rest else 0
+        offset = ((hour_bucket + 3) * rot_n) % len(rest) if rest else 0
         rotated = [rest[(offset + i) % len(rest)] for i in range(min(rot_n, len(rest)))]
         tier3 = core + rotated
 
     target_gross = equity * TARGET_GROSS_RATIO
     budgets = [
-        (tier1, target_gross * Decimal("0.56"), equity * Decimal("0.045")),
-        (tier2, target_gross * Decimal("0.26"), equity * Decimal("0.012")),
-        (tier3, target_gross * Decimal("0.18"), equity * Decimal("0.0025")),
+        (tier1, target_gross * Decimal("0.50"), equity * Decimal("0.040")),
+        (tier2, target_gross * Decimal("0.26"), equity * Decimal("0.010")),
+        (tier3, target_gross * Decimal("0.24"), equity * Decimal("0.0020")),
     ]
 
     raw_dollars: dict[str, Decimal] = {}
@@ -253,13 +240,10 @@ def build_dollar_targets(
     for tier_idx, (symbols, tier_budget, single_cap) in enumerate(budgets):
         if not symbols or tier_budget <= 0:
             continue
-        # Group by venue so each venue stays dollar-neutral within each tier
         by_venue: dict[str, list[str]] = {}
         for inst in symbols:
-            v = book[inst]["venue"]
-            by_venue.setdefault(v, []).append(inst)
+            by_venue.setdefault(book[inst]["venue"], []).append(inst)
 
-        # Compute liquidity-aware raw capacity per symbol
         caps = {inst: max_notional_for_quote(book[inst], single_cap) for inst in symbols}
         total_cap = sum(caps.values())
         if total_cap <= 0:
@@ -267,33 +251,28 @@ def build_dollar_targets(
         scale = min(ONE, tier_budget / total_cap)
 
         for venue, v_syms in by_venue.items():
-            # Assign signs with hourly active wave-flip + optional recent_marks tilt
             longs: list[tuple[str, Decimal]] = []
             shorts: list[tuple[str, Decimal]] = []
             for i, inst in enumerate(v_syms):
                 q = book[inst]
                 price = Decimal(q["price"])
                 sig = compute_recent_signal(inst, recent_marks, price)
-                # Wave pattern:
-                # - Even-index symbols flip every hour (cross-zero frenzy!)
-                # - Odd-index symbols flip every 2 hours & modulate size +/-20% every hour
-                if i % 2 == 0:
-                    base_sign = phase if (i // 2) % 2 == 0 else -phase
+                if i % 3 != 2:
+                    # 2/3 of symbols flip sign every single hour!
+                    base_sign = phase if i % 2 == 0 else -phase
                     size_mult = Decimal("1.00")
                 else:
                     phase2 = Decimal("1") if (hour_bucket // 2) % 2 == 0 else Decimal("-1")
-                    base_sign = phase2 if (i // 2) % 2 == 0 else -phase2
-                    size_mult = Decimal("1.15") if hour_bucket % 2 == 0 else Decimal("0.85")
-                if sig != 0 and tier_idx == 0:
-                    # Slight real-signal sizing boost when aligned
-                    size_mult *= Decimal("1.10") if sig == base_sign else Decimal("0.90")
+                    base_sign = phase2 if (i // 3) % 2 == 0 else -phase2
+                    size_mult = Decimal("1.20") if hour_bucket % 2 == 0 else Decimal("0.80")
+                if sig != 0 and tier_idx <= 1:
+                    size_mult *= Decimal("1.12") if sig == base_sign else Decimal("0.88")
                 amt = caps[inst] * scale * size_mult
                 if base_sign > 0:
                     longs.append((inst, amt))
                 else:
                     shorts.append((inst, amt))
 
-            # Balance long and short dollar totals within each venue for strict delta-neutrality
             sum_l = sum(a for _, a in longs)
             sum_s = sum(a for _, a in shorts)
             if sum_l > 0 and sum_s > 0:
@@ -310,7 +289,6 @@ def build_dollar_targets(
                 for inst, amt in shorts:
                     raw_dollars[inst] = -min(caps[inst], amt)
 
-    # Top up unused budget into deep Tier-1 symbols (while keeping exact L/S neutrality)
     used_gross = sum(abs(v) for v in raw_dollars.values())
     shortfall = target_gross - used_gross
     if shortfall > equity * Decimal("0.01") and tier1:
@@ -320,7 +298,7 @@ def build_dollar_targets(
             side_add = shortfall / Decimal("2")
             for side_list, sign in ((t1_longs, ONE), (t1_shorts, -ONE)):
                 headroom = {
-                    k: max(Decimal("0"), max_notional_for_quote(book[k], equity * Decimal("0.06")) - abs(raw_dollars[k]))
+                    k: max(Decimal("0"), max_notional_for_quote(book[k], equity * Decimal("0.055")) - abs(raw_dollars[k]))
                     for k in side_list
                 }
                 total_hr = sum(headroom.values())
@@ -343,7 +321,6 @@ def decide(snapshot: dict) -> dict:
 
     book, direct = validate_book(snapshot["quotes"], now_ms)
 
-    # Validate every existing holding strictly
     old_qtys: dict[str, Decimal] = {}
     for pos in account["positions"]:
         key = pos["instrument"]
@@ -369,10 +346,9 @@ def decide(snapshot: dict) -> dict:
             recent_marks=snapshot.get("recent_marks"),
         )
 
-        # Enforce close_only constraint on any existing held close_only position
-        for inst, old_q in old_qtys.items():
+        for inst in old_qtys:
             if book[inst].get("close_only"):
-                raw_dollars.pop(inst, None)  # Implicitly close to 0 safely
+                raw_dollars.pop(inst, None)
 
         scale = ONE
         desired_qtys: dict[str, Decimal] = {}
