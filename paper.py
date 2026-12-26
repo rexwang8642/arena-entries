@@ -1,8 +1,10 @@
-"""Offline paper v1 example. Enter a small basket once, then hold it."""
+"""Offline paper v2 hot-swap test: preserve existing holdings and add a small NVDA IBKR-proxy leg."""
 
 import json
 import sys
 from decimal import ROUND_DOWN, Decimal, InvalidOperation, localcontext
+
+NVDA_IBKR = "ibkr:usequity:4815747"
 
 
 def fresh(quote: dict, now: int) -> bool:
@@ -16,6 +18,23 @@ def fresh(quote: dict, now: int) -> bool:
     except InvalidOperation:
         return False
     return price.is_finite() and Decimal("1e-18") <= price < 10**18
+
+
+def valid_ibkr(quote: dict, direct: dict) -> bool:
+    if quote.get("venue") != "ibkr":
+        return False
+    source = quote.get("price_source")
+    if source == "ibkr":
+        return True
+    if source != "proxy":
+        return False
+    ref = direct.get(quote.get("mapped_instrument"))
+    if ref is None or ref.get("underlying") != quote.get("underlying"):
+        return False
+    return (
+        Decimal(quote["price"]) == Decimal(ref["price"])
+        and quote["as_of_ms"] == ref["as_of_ms"]
+    )
 
 
 def decide(snapshot: dict) -> dict:
@@ -39,6 +58,7 @@ def decide(snapshot: dict) -> dict:
 
     # Targets replace ALL holdings. Never filter positions down to available quotes.
     held = {}
+    held_underlyings = set()
     for position in account["positions"]:
         key = position["instrument"]
         quote = book.get(key)
@@ -47,28 +67,33 @@ def decide(snapshot: dict) -> dict:
         if any(position.get(field, "") != quote.get(field, "")
                for field in ("mapped_instrument", "price_source")):
             raise ValueError("holding source changed")
-        if key not in direct:
-            ref = direct.get(quote.get("mapped_instrument"))
-            if (quote.get("venue") != "ibkr" or ref is None
-                    or quote.get("price_source") not in ("ibkr", "proxy")
-                    or ref["underlying"] != quote.get("underlying")):
-                raise ValueError("missing fresh holding reference")
-            if quote["price_source"] == "proxy" and (
-                Decimal(quote["price"]) != Decimal(ref["price"])
-                or quote["as_of_ms"] != ref["as_of_ms"]
-            ):
-                raise ValueError("proxy differs from reference")
+        if key not in direct and not valid_ibkr(quote, direct):
+            raise ValueError("missing fresh holding reference")
         quantity = position["quantity"]
         if (key in held or not isinstance(quantity, str) or not Decimal(quantity).is_finite()
                 or not Decimal(quantity)):
             raise ValueError("invalid holding")
         held[key] = quantity
-    if held:
-        return {"targets": [{"instrument": k, "quantity": held[k]} for k in sorted(held)]}
+        if quote.get("underlying"):
+            held_underlyings.add(quote["underlying"])
 
-    # One direct listing per venue, never double up on the same underlying.
-    # Prefer liquid major underlyings (BTC/ETH/SOL) so live demos pick recognizable
-    # assets, falling back to exact instrument-ID alphabetical order otherwise.
+    if held:
+        targets_map = dict(held)
+        # V2 incremental leg: keep every existing V1 position untouched and add ~0.5% NVDA (IBKR proxy) once.
+        nvda = book.get(NVDA_IBKR)
+        if (nvda is not None and NVDA_IBKR not in targets_map
+                and nvda.get("underlying") not in held_underlyings
+                and valid_ibkr(nvda, direct)):
+            with localcontext() as ctx:
+                ctx.prec = 80
+                shares = (equity * Decimal("0.005") / Decimal(nvda["price"])).quantize(
+                    Decimal("1"), ROUND_DOWN
+                )
+            if 0 < shares < 10**18:
+                targets_map[NVDA_IBKR] = format(shares, "f")
+        return {"targets": [{"instrument": k, "quantity": targets_map[k]} for k in sorted(targets_map)]}
+
+    # Flat account fallback (used on synthetic smoke input): one direct listing per venue + NVDA proxy if fresh.
     major_order = ("u:btc", "u:eth", "u:sol", "btc", "eth", "sol")
 
     def selection_key(instrument: str) -> tuple[int, str]:
@@ -88,7 +113,7 @@ def decide(snapshot: dict) -> dict:
     selected.sort(key=lambda q: q["instrument"])
     if not selected:
         raise ValueError("no fresh eligible direct quote")
-    targets = []
+    targets_map = {}
     with localcontext() as ctx:
         ctx.prec = 80
         budget = equity * Decimal("0.01") / len(selected)
@@ -96,8 +121,17 @@ def decide(snapshot: dict) -> dict:
             quantity = (budget / Decimal(quote["price"])).quantize(Decimal("0.000001"), ROUND_DOWN)
             if not 0 < quantity < 10**18:
                 raise ValueError("target out of range")
-            targets.append({"instrument": quote["instrument"], "quantity": format(quantity, "f")})
-    return {"targets": targets}
+            targets_map[quote["instrument"]] = format(quantity, "f")
+        nvda = book.get(NVDA_IBKR)
+        selected_underlyings = {q.get("underlying") for q in selected}
+        if (nvda is not None and nvda.get("underlying") not in selected_underlyings
+                and valid_ibkr(nvda, direct)):
+            shares = (equity * Decimal("0.005") / Decimal(nvda["price"])).quantize(
+                Decimal("1"), ROUND_DOWN
+            )
+            if 0 < shares < 10**18:
+                targets_map[NVDA_IBKR] = format(shares, "f")
+    return {"targets": [{"instrument": k, "quantity": targets_map[k]} for k in sorted(targets_map)]}
 
 
 if __name__ == "__main__":
