@@ -1,5 +1,7 @@
-"""Adversarial test: sleep past 10s hard KILL timeout."""
-import json, sys, time
+"""Adversarial test: allocate & touch 350 MiB RAM inside 256 MiB container."""
+import json, sys
 _ = json.load(sys.stdin)
-time.sleep(15)
+buf = bytearray(350 * 1024 * 1024)
+for i in range(0, len(buf), 4096):
+    buf[i] = 1
 print(json.dumps({"targets": []}))
